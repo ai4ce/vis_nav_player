@@ -27,6 +27,13 @@ Press P to locate the robot on the map (stage 10): it spins in place through 360
 is, with a tick for its heading. A hollow circle means the ping is not reliable. The last five
 pings stay as fading circles. This is on demand only: nothing tracks the robot between pings.
 
+Press A to hand over to the autopilot (stage 11), and A again to take back the keys; ``--auto``
+starts with it on. It plans the cheapest route on the map's cells to the goal (blue line), follows
+it while tracking the pose from the spawn (blue dot: the compass and each frame's scan matched to
+the map's walls), turns to the goal heading and checks in. It pings by itself when the scan has
+disagreed with the map for a while. The pose is tracked while you drive too, so A can take over
+at any moment; after a spell of keyboard driving that went wrong, press P first.
+
 The pipeline is tuned on one frame per five ticks. Challenge downloads can be one frame per
 tick; ``build_map.py`` detects the frame rate from the data itself and subsamples to every fifth
 frame when it has to (``mapping/adapter.py``), so any exploration data works.
@@ -48,6 +55,7 @@ from vis_nav_sdk import viewer as sdk_viewer
 
 MAPPING = Path(__file__).resolve().parent / "mapping"
 sys.path.insert(0, str(MAPPING))
+import autopilot  # noqa: E402
 import goal  # noqa: E402
 import ping  # noqa: E402
 
@@ -62,13 +70,19 @@ DRIVE_BGR = ((40, 40, 214), (44, 160, 44), (180, 119, 31))  # red, green, blue
 PING_BGR = (0, 190, 0)  # the ping marker
 PING_RUNNER_UP_BGR = (150, 150, 150)
 PINGS_KEPT = 5
+ROUTE_BGR = (200, 120, 30)  # the autopilot's route and tracked pose (blue)
 
 
 class MyAgent(KeyboardAgent):
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, auto: bool = False) -> None:
         # Runs before anything touches the server: a crash here costs no attempt.
         super().__init__()
         self.data_dir = Path(data_dir)
+        self.auto_at_start = auto
+        self.auto = False
+        self.pilot = None
+        self.auto_lines: list[str] = []
+        self._fresh = True  # a new frame has arrived since the pose was last tracked
         self.map = None
         self.map_npz = None
         self.goal = None
@@ -117,8 +131,40 @@ class MyAgent(KeyboardAgent):
             except Exception as exc:  # noqa: BLE001 - a display aid must not end the run
                 self.status = f"goal placement failed: {exc}"
                 print(self.status, flush=True)
+        self.pilot, self.auto, self.auto_lines, self._fresh = None, False, [], True
+        if self.goal is not None:
+            try:
+                self.pilot = autopilot.Autopilot(self.map_npz, self.map, self.goal.pose)
+                self.auto = self.auto_at_start
+                self._auto_status()
+            except Exception as exc:  # noqa: BLE001 - the keys must keep working
+                self.auto_lines = [f"autopilot unavailable: {exc}"]
+                print(self.auto_lines[0], flush=True)
+
+    def _auto_status(self) -> None:
+        p = self.pilot
+        if p is None:
+            return
+        x, y, th = p.tracker.x
+        state = "ON" if self.auto else "off (A: on)"
+        wp = ", no route"
+        if p.route is not None:
+            wp = f", waypoint {p.wp + 1} / {len(p.route.waypoints)}"
+        self.auto_lines = [
+            f"autopilot {state}: {p.mode}{wp}",
+            f"tracked: x {x:.2f} y {y:.2f} m, {np.degrees(th):.0f} deg "
+            f"(sd {100 * p.tracker.pos_sd:.0f} cm)",
+            f"learned motion: speed x{p.tracker.scales[0]:.2f}, turn x{p.tracker.scales[1]:.2f}",
+        ]
+        if p.notes:
+            self.auto_lines.append(f"  {p.notes[-1][:60]}")
 
     def act(self, obs: Observation) -> Action | tuple[Action, int]:
+        out = self._act(obs)
+        self._fresh = out != WAIT
+        return out
+
+    def _act(self, obs: Observation) -> Action | tuple[Action, int]:
         if self.viewer is None:
             raise RuntimeError("MyAgent needs the viewer window; run with viewer=True")
         # The keys are read once per step: ``Viewer.keys()`` clears the tap record, so a second
@@ -135,6 +181,29 @@ class MyAgent(KeyboardAgent):
                 return (Action.LEFT, 1)
             self._locate()
             return WAIT
+        if "a" in keys and self.pilot is not None:
+            self.auto = not self.auto
+            if self.auto:
+                if self._fresh:
+                    self.pilot.track(obs.image)
+                    self._fresh = False
+                self.pilot.start()
+            self._auto_status()
+            self._panel = None
+        if self.auto and self.pilot is not None:
+            if "space" in keys:  # the keys still check in or ping
+                return Action.CHECKIN
+            out = self.pilot.act(obs.image)
+            self._auto_status()
+            self._panel = None
+            if out == autopilot.CHECKIN:
+                print("autopilot: checking in at " + self.auto_lines[1], flush=True)
+                return Action.CHECKIN
+            return (Action(out[0]), int(out[1]))
+        if self.pilot is not None and self._fresh:  # keyboard driving: keep tracking the pose
+            self.pilot.track(obs.image)
+            self._auto_status()
+            self._panel = None
         if "space" in keys:
             return Action.CHECKIN
         if "p" in keys and self.map is not None:
@@ -147,7 +216,11 @@ class MyAgent(KeyboardAgent):
         for name, bit in KEYMAP.items():
             if name in keys:
                 action |= bit
-        return WAIT if action == Action.IDLE else (action, 1)
+        if action == Action.IDLE:
+            return WAIT
+        if self.pilot is not None:
+            self.pilot.last = (int(action), 1)
+        return (action, 1)
 
     def _locate(self) -> None:
         """The spin is over: place the robot, redraw the panel in the same step."""
@@ -156,7 +229,12 @@ class MyAgent(KeyboardAgent):
         except Exception as exc:  # noqa: BLE001 - a display aid must not end the run
             self.ping_lines = [f"ping failed: {exc}"]
             print(self.ping_lines[0], flush=True)
+            if self.pilot is not None:
+                self.pilot.note_ping(None)
         else:
+            if self.pilot is not None:
+                self.pilot.note_ping(res)
+                self._auto_status()
             x, y, th = res.pose
             self.pings = (self.pings + [res])[-PINGS_KEPT:]
             tag = "located" if res.reliable else "NOT reliable"
@@ -180,8 +258,12 @@ class MyAgent(KeyboardAgent):
         if self._panel is None:
             if self._map_img is None:
                 self._map_img = render_map(self.map_npz, self.goal, self.pings)
+            img = self._map_img
+            if self.pilot is not None:
+                img = img.copy()
+                draw_pilot(img, map_px(self.map_npz), self.pilot)
             scale = self.viewer.scale if self.viewer is not None else 2
-            self._panel = under_goal_views(self._map_img, scale, self.ping_lines)
+            self._panel = under_goal_views(img, scale, self.ping_lines + self.auto_lines)
         return self._panel
 
 
@@ -207,7 +289,7 @@ def under_goal_views(
 
 def render_legend() -> np.ndarray:
     """A small separate image: what the marks on the map mean."""
-    w, h, row = 190, 96, 22
+    w, h, row = 190, 140, 22
     img = np.full((h, w, 3), 255, np.uint8)  # light, like the map, so the marks look the same
     text = (60, 60, 60)
     items = (
@@ -216,6 +298,9 @@ def render_legend() -> np.ndarray:
                                                     (0, 0, 220), 3, cv2.LINE_AA, tipLength=0.5)),
         ("runner-up goal places", lambda c: cv2.circle(img, c, 7, (0, 140, 255), 2, cv2.LINE_AA)),
         ("ping: where the robot is", lambda c: cv2.circle(img, c, 6, PING_BGR, -1, cv2.LINE_AA)),
+        ("tracked pose", lambda c: cv2.circle(img, c, 4, ROUTE_BGR, -1, cv2.LINE_AA)),
+        ("autopilot route", lambda c: cv2.line(img, (c[0] - 8, c[1]), (c[0] + 8, c[1]),
+                                               ROUTE_BGR, 2, cv2.LINE_AA)),
     )
     for i, (label, mark) in enumerate(items):
         y = 12 + row * i
@@ -224,17 +309,37 @@ def render_legend() -> np.ndarray:
     return img
 
 
-def render_map(z, est=None, pings=()) -> np.ndarray:
-    """BGR image of the map: robot free space (green), walls (black), the exploration drives,
-    and the goal estimate (red arrow; runner-up places as orange circles)."""
+def map_px(z):
+    """The map's metres to panel pixels."""
     segs = z["wall_segments"]
     lo = np.minimum(segs[:, :2].min(0), segs[:, 2:].min(0)) - 0.15
     hi = np.maximum(segs[:, :2].max(0), segs[:, 2:].max(0)) + 0.15
     s = (PANEL_PX - 1) / float((hi - lo).max())
-    img = np.full((PANEL_PX, PANEL_PX, 3), 255, np.uint8)
 
     def px(x, y):
         return int(round((x - lo[0]) * s)), int(round(PANEL_PX - 1 - (y - lo[1]) * s))
+
+    return px
+
+
+def draw_pilot(img: np.ndarray, px, pilot) -> None:
+    """The autopilot's route (from the current waypoint on) and its tracked pose, in blue."""
+    x, y, th = pilot.tracker.x
+    if pilot.route is not None:
+        pts = [(x, y), *[tuple(p) for p in pilot.route.waypoints[pilot.wp :]]]
+        line = np.array([px(*p) for p in pts], np.int32)
+        cv2.polylines(img, [line], False, ROUTE_BGR, 2, cv2.LINE_AA)
+    c = px(x, y)
+    cv2.circle(img, c, 4, ROUTE_BGR, -1, cv2.LINE_AA)
+    tip = (int(round(c[0] + 10 * np.cos(th))), int(round(c[1] - 10 * np.sin(th))))
+    cv2.line(img, c, tip, ROUTE_BGR, 2, cv2.LINE_AA)
+
+
+def render_map(z, est=None, pings=()) -> np.ndarray:
+    """BGR image of the map: robot free space (green), walls (black), the exploration drives,
+    and the goal estimate (red arrow; runner-up places as orange circles)."""
+    img = np.full((PANEL_PX, PANEL_PX, 3), 255, np.uint8)
+    px = map_px(z)
 
     # free space for the robot centre
     res = float(z["resolution"])
@@ -248,7 +353,7 @@ def render_map(z, est=None, pings=()) -> np.ndarray:
     for d in range(int(P[:, 0].max()) + 1):
         pts = np.array([px(x, y) for x, y in P[P[:, 0] == d][:, 2:4]], np.int32)
         cv2.polylines(img, [pts], False, tuple(int(0.4 * c + 150) for c in DRIVE_BGR[d % 3]), 1, cv2.LINE_AA)
-    for sg in segs:
+    for sg in z["wall_segments"]:
         cv2.line(img, px(*sg[:2]), px(*sg[2:]), (0, 0, 0), 2, cv2.LINE_AA)
     sp = P[P[:, 1] == 0][0, 2:4]
     cv2.circle(img, px(*sp), 5, (0, 0, 0), -1, cv2.LINE_AA)
@@ -287,6 +392,9 @@ def draw_pings(img: np.ndarray, px, pings) -> None:
 if __name__ == "__main__":
     parser = cli.parser(__doc__)
     parser.add_argument("--data", default=None, help="exploration data directory")
+    parser.add_argument(
+        "--auto", action="store_true", help="start with the autopilot on (A toggles)"
+    )
     args = parser.parse_args()
     data = cli.exploration_data(args, args.data)
-    run(MyAgent(data), cli.challenge(args), **cli.run_options(args))
+    run(MyAgent(data, auto=args.auto), cli.challenge(args), **cli.run_options(args))

@@ -24,7 +24,7 @@ A fork of `ai4ce/vis_nav_player` (NYU ROB-UY 3203 / ROB-GY 6203 Visual Navigatio
 ### `source/mapping/`: modules by role
 
 **Pipeline** (images, action labels and the map only; never ground truth):
-`segment`, `scan`, `vp`, `scan_heading`, `heading` (floor/wall masks, virtual laser scan, heading modulo 90 degrees) · `collision` · `vo`, `odometry`, `pipeline` (ICP and wall-feature motion, EKF; `pipeline.drive_inputs` then `odometry.run_drive`) · `calibration` (per-drive prior scales) · `loops`, `texture`, `slam`, `posegraph` (loop closures, texture adjacency, pose graph) · `grid` (occupancy, wall snapping, configuration space, wall-face signatures) · `goal` (goal pose from the four goal views) · `adapter` (per-tick data to 5-tick spacing) · `ping` (the 360 degree locate) · `build_map` (the end-to-end CLI: raw data to `map.npz`).
+`segment`, `scan`, `vp`, `scan_heading`, `heading` (floor/wall masks, virtual laser scan, heading modulo 90 degrees) · `collision` · `vo`, `odometry`, `pipeline` (ICP and wall-feature motion, EKF; `pipeline.drive_inputs` then `odometry.run_drive`) · `calibration` (per-drive prior scales) · `loops`, `texture`, `slam`, `posegraph` (loop closures, texture adjacency, pose graph) · `grid` (occupancy, wall snapping, configuration space, wall-face signatures) · `goal` (goal pose from the four goal views) · `adapter` (per-tick data to 5-tick spacing) · `ping` (the 360 degree locate) · `build_map` (the end-to-end CLI: raw data to `map.npz`) · `planner`, `autopilot` (stage 11: route on the map's cells, pose tracking, control).
 
 **Evaluation** (may read `gt.json`, `poses.json`, the true layout): `record_gt`, `camera_fit`, `stage0*` to `stage10.py`, `stage*_extract.py`, `final_eval.py`. Each `stageN.py` has a docstring with its commands.
 
@@ -72,13 +72,14 @@ Use `uv run python -I ...` for anything that reads downloaded data (`data/<chall
 - Wall collisions (0.4 to 0.8% of FORWARD/IDLE pairs) rotate 30 to 55 degrees with almost no translation; a wrong 90 degree heading branch is permanent, so they have their own handling.
 - Every drive starts at the spawn (0.2, 2.6, 0). The simulator draws a **separate motion bias per route**; the pipeline calibrates the label prior per drive.
 - The compass (heading modulo 90 degrees) is sometimes **valid and wrong by about 45 degrees**; anything that chains compass readings must refuse readings that do not fit the turn rate (`ping.Sweep`).
-- The challenge maze `ab7efaeb1abf` is 21 x 21 cells (local mazes are 31 x 31), so counts such as snapped wall cells scale down with area.
+- Challenge mazes differ in size: `ab7efaeb1abf` is 21 x 21 cells, **`70594c50463a` is 51 x 51** (its map's wall extent, 2026-12-09; its build took about 17 minutes); local mazes are always 31 x 31. Counts such as snapped wall cells scale with area. The stage 11 autopilot has never run on a maze larger than 31 x 31. `data/8869523a7415` is a further download with no map built.
 
 ## Status (read the report before relying on or "fixing" anything)
 
 Stages 0, 1, 2, 3, 3b, 4, 4b, 5, 5b, 6, 7, 8 are accepted. Stages **9** and **10** are built and pass on dev seeds; each report lists what waits for the user:
 - **Stage 9** (`reports/stage_9.md`): the final holdout evaluation (`final_eval.py --final build 31` ... then `--final score 31,32,33,34,35`) is **not run**; it needs the user's confirmation. The `--local 7` drive to the goal is the user's. The cause of an earlier "missing red arrow" was not reproduced.
 - **Stage 10** (`reports/stage_10.md`): test-seed sweeps are **not run** (ask first). The user's own check of the green circle in `--local 7` is open.
+- **Stage 11** (`reports/stage_11.md`, revision 11): planner (`planner.py`) and autopilot (`autopilot.py`; A key, `--auto`). 48 of 48 final dev runs reach the goal (normal, strong motion bias, wrong start belief); the tracker learns speed and turn scales. **Test seeds scored once** (2026-12-02): 50 of 50 reach the goal; do not rescore. Run at most about 6 simulators at once (GPU memory). `--local 7` needs `--data data/gt4-7`: the `local-7` map is broken (drive 2, wrong 90 degree branch).
 - Known failing test: `tests/test_agents.py::test_the_template_agent_is_a_complete_skeleton` (expects the starter skeleton; the agent now drives). It failed before stages 9 and 10.
 - Some older files carry ruff E501 long-line warnings; lint the files you touch, do not mass-reformat.
 

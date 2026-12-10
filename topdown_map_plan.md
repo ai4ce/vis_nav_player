@@ -2,7 +2,17 @@
 
 **Repo:** fork of `ai4ce/vis_nav_player` (NYU ROB-GY 6203 Visual Navigation Challenge)
 **End goal:** from the provided exploration trajectories, build a metric top-down (zenithal) occupancy map of the maze with wall-texture signatures, and place the goal pose on it.
-**Out of scope for this plan:** live localization during a run, path planning, autonomous control. Those come in a follow-up plan that consumes this map.
+**Out of scope for this plan:** live localization during a run, path planning, autonomous control. Those come in a follow-up plan that consumes this map. *(Revision 11: the user asked for planning and control here, as stage 11.)*
+
+## Revision 11 (2026-12-02): stage 11, planner and autopilot (user's request)
+
+The user asked (2026-12-02) to build a planner and an automatic agent on top of this map and to test them. This is **stage 11**; stages 0 to 10 are unchanged and not rerun. Report: `reports/stage_11.md`.
+
+- **Planner** (`source/mapping/planner.py`, pipeline): cheapest route in ticks over (lattice cell, facing) states on the map's free cells (not a wall cell; decided by the map or a room cell; centre in the configuration space). Costs: one cell forward 6.7 ticks, a quarter turn 26.2 ticks, the final turn to the goal heading. Waypoints are the corners.
+- **Autopilot** (`source/mapping/autopilot.py`, pipeline): pose tracked from the spawn (the map's anchor) by the nominal tick motion, the gated compass and each frame's scan fitted to the map's wall segments with the prediction as a prior; carrot following, turns in place, final alignment, check-in. It pings (stage 10) when the scan stays inconsistent with the map, and blocks a cell when a wall is seen ahead where the map has none.
+- **Agent:** A toggles the autopilot, `--auto` starts with it; the route and tracked pose are drawn on the map.
+- **Evaluation** (`source/mapping/stage11.py`): episodes in the local simulator with the challenge's motion noise and JPEG frames, maps built from `gt4` exploration data, `msaa=4`; scored with the course rubric (≤ 0.2 m and ≤ 20° to reach; points for ≤ 0.1 m, ≤ 10°, SPL). Dev seeds only; test seeds need the user's go-ahead (`--allow-test`), holdout never.
+- **Criteria (dev):** every run reaches the goal; median arrival within 0.1 m and 10°; SPL ≥ 0.95 on runs without a ping; tracking error (evaluation only) median < 2 cm; compute < 100 ms per step.
 
 ## Revision 10 (2026-10-18): stages 7 and 8 done; stage 9 rewritten; seed discipline
 
